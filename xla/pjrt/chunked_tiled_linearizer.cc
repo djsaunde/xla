@@ -75,6 +75,7 @@ TiledLinearizer::CreateChunkedTransposePlan(
   if (dims.empty() || minor_to_major.size() != dims.size()) {
     return nullptr;
   }
+  absl::Span<const Tile> tiles = device_layout.tiles();
   const int64_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
   if (total_device_bytes <= target_chunk_bytes) {
     return nullptr;
@@ -82,28 +83,40 @@ TiledLinearizer::CreateChunkedTransposePlan(
   const int64_t elem_bits = ShapeUtil::ElementSizeInBits(device_shape);
   const int64_t host_bits =
       primitive_util::ByteWidth(device_shape.element_type()) * 8;
-  // Rejects:
-  // - On-device element bit widths that match neither the primitive storage
-  //   width nor the unpacked host byte width (e.g., `E(16)` or `E(32)` padding
-  //   on 8/16-bit types).
-  // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
-  //   separate high/low 32-bit words across tiles.
-  // - Any bit width where `packing_factor` elements do not make a 32-bit word.
-  if (elem_bits <= 0 || elem_bits > 32 || 32 % elem_bits != 0 ||
-      (elem_bits !=
-           primitive_util::StorageBitWidth(device_shape.element_type()) &&
-       elem_bits != host_bits)) {
-    return nullptr;
-  }
   const int64_t elem_byte_width = std::max<int64_t>(1, elem_bits / 8);
   absl::InlinedVector<int64_t, 6> tiling_storage;
   std::vector<TransposePlan::Tiling> device_tilings;
-  if (!TiledLinearizer::ResolveDeviceTilings(
-           dims, static_cast<int>(dims.size()), elem_byte_width, device_layout,
-           static_cast<int>(elem_bits), /*keep_single_1d_tile=*/true,
-           tiling_storage, device_tilings)
-           .ok()) {
-    return nullptr;
+  if (tiles.empty()) {
+    // Untiled dense device layouts (e.g. GPU): support byte-sized native types
+    // (sub-byte packing uses the unchunked fallback).
+    if (primitive_util::IsSubByteNonPredType(device_shape.element_type()) ||
+        elem_bits != host_bits ||
+        (elem_bits != 8 && elem_bits != 16 && elem_bits != 32 &&
+         elem_bits != 64 && elem_bits != 128)) {
+      return nullptr;
+    }
+  } else {
+    // Rejects:
+    // - On-device element bit widths that match neither the primitive storage
+    //   width nor the unpacked host byte width (e.g., `E(16)` or `E(32)`
+    //   padding on 8/16-bit types).
+    // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
+    //   separate high/low 32-bit words across tiles.
+    // - Any bit width where `packing_factor` elements do not make a 32-bit
+    //   word.
+    if (elem_bits <= 0 || elem_bits > 32 || 32 % elem_bits != 0 ||
+        (elem_bits !=
+             primitive_util::StorageBitWidth(device_shape.element_type()) &&
+         elem_bits != host_bits)) {
+      return nullptr;
+    }
+    if (!TiledLinearizer::ResolveDeviceTilings(
+             dims, static_cast<int>(dims.size()), elem_byte_width,
+             device_layout, static_cast<int>(elem_bits),
+             /*keep_single_1d_tile=*/true, tiling_storage, device_tilings)
+             .ok()) {
+      return nullptr;
+    }
   }
 
   constexpr int64_t kMaxChunks = 1024;
@@ -141,6 +154,15 @@ TiledLinearizer::CreateChunkedTransposePlan(
                     .ok()) {
       return nullptr;
     }
+    if (tiles.empty()) {
+      absl::InlinedVector<int64_t, 4> device_strides(dims.size());
+      if (!ShapeUtil::UnpackedByteStrides(device_shape,
+                                          absl::MakeSpan(device_strides))
+               .ok() ||
+          input_strides == device_strides) {
+        return nullptr;
+      }
+    }
     plan_dims.assign(dims.begin(), dims.end());
     permutation.assign(minor_to_major.rbegin(), minor_to_major.rend());
     options.input_striding = TransposePlan::Striding{input_strides};
@@ -149,10 +171,16 @@ TiledLinearizer::CreateChunkedTransposePlan(
       options.dest_bits_per_element = static_cast<int>(elem_bits);
     }
     options.chunk_contiguity = TransposePlan::ChunkContiguity::kOutput;
-    options.tile_padding = uint8_t{0};
+    if (!tiles.empty()) {
+      options.tile_padding = uint8_t{0};
+    }
   } else {
     DCHECK(!host_byte_strides.has_value());
     if (!has_unpacked_host_layout(host_shape)) {
+      return nullptr;
+    }
+    absl::Span<int64_t const> host_m2m = host_shape.layout().minor_to_major();
+    if (tiles.empty() && host_m2m == minor_to_major) {
       return nullptr;
     }
     absl::InlinedVector<int64_t, 4> logical_to_phys(dims.size());
@@ -160,7 +188,6 @@ TiledLinearizer::CreateChunkedTransposePlan(
       logical_to_phys[*it] = plan_dims.size();
       plan_dims.push_back(dims[*it]);
     }
-    absl::Span<int64_t const> host_m2m = host_shape.layout().minor_to_major();
     for (auto it = host_m2m.rbegin(); it != host_m2m.rend(); ++it) {
       permutation.push_back(logical_to_phys[*it]);
     }
