@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/coordination/coordination_service_agent.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,6 +29,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "xla/pjrt/distributed/coordination/coordination_client.h"
@@ -48,7 +50,9 @@ using xla::coordination::KeyValueEntry;
 
 using ::testing::_;
 using ::testing::DoAll;
+using ::testing::HasSubstr;
 using ::testing::InvokeArgument;
+using ::testing::InvokeWithoutArgs;
 using ::testing::Return;
 using ::testing::SetArgPointee;
 using ::testing::UnorderedPointwise;
@@ -159,8 +163,12 @@ class CoordinationServiceAgentTest : public ::testing::Test {
         agent_, CoordinationServiceAgent::Create(
                     tsl::Env::Default(),
                     /*task_id=*/0, config, std::move(client_),
-                    /*error_fn=*/[](absl::Status s) {
+                    /*error_fn=*/[this](absl::Status s) {
                       LOG(ERROR) << "Coordination agent is set to error: " << s;
+                      if (!agent_error_reported_.HasBeenNotified()) {
+                        agent_error_ = s;
+                        agent_error_reported_.Notify();
+                      }
                     }));
   }
 
@@ -172,6 +180,10 @@ class CoordinationServiceAgentTest : public ::testing::Test {
   }
 
  protected:
+  // The error that the agent reported through its error callback. Only valid
+  // after `agent_error_reported_` has been notified.
+  absl::Status agent_error_;
+  absl::Notification agent_error_reported_;
   std::unique_ptr<CoordinationServiceAgent> agent_;
   std::unique_ptr<TestCoordinationClient> client_ =
       std::make_unique<TestCoordinationClient>();
@@ -453,6 +465,87 @@ TEST_F(CoordinationServiceAgentTest,
   // Wait a bit for the error polling thread to start.
   absl::SleepFor(absl::Seconds(2));
   ASSERT_TRUE(agent_->IsError());
+}
+
+TEST_F(CoordinationServiceAgentTest,
+       PollForErrorRpcFailureResumesPollingAfterHeartbeat) {
+  std::atomic<int> num_heartbeats = 0;
+  EXPECT_CALL(*GetClient(), HeartbeatAsync(_, _, _, _))
+      .WillRepeatedly(DoAll(InvokeWithoutArgs([&num_heartbeats]() {
+                              num_heartbeats.fetch_add(
+                                  1, std::memory_order_relaxed);
+                            }),
+                            InvokeArgument<3>(absl::OkStatus())));
+  // The first polling RPC fails as if the connection to the service was lost.
+  // The second one stays pending, like a healthy long poll.
+  int num_heartbeats_before_second_poll = 0;
+  absl::Notification second_poll_started;
+  EXPECT_CALL(*GetClient(), PollForErrorAsync(_, _, _, _))
+      .WillOnce(InvokeArgument<3>(absl::UnavailableError("Connection reset.")))
+      .WillOnce(InvokeWithoutArgs([&]() {
+        num_heartbeats_before_second_poll =
+            num_heartbeats.load(std::memory_order_relaxed);
+        second_poll_started.Notify();
+      }));
+  CoordinationServiceAgent::Config config;
+  config.poll_for_error_from_service_at_startup = true;
+  // No regular heartbeat is due during this test, so any heartbeat is the one
+  // that the failed polling RPC asked for.
+  config.heartbeat_timeout = absl::Hours(1);
+  InitializeAgent(config);
+
+  ASSERT_THAT(agent_->Connect(), absl_testing::IsOk());
+
+  ASSERT_TRUE(
+      second_poll_started.WaitForNotificationWithTimeout(absl::Minutes(1)));
+  EXPECT_EQ(num_heartbeats_before_second_poll, 1);
+  EXPECT_FALSE(agent_->IsError());
+  // Stop the heartbeat thread before the variables captured above go away.
+  EXPECT_THAT(agent_->Shutdown(), absl_testing::IsOk());
+}
+
+TEST_F(CoordinationServiceAgentTest,
+       PollForErrorRpcFailureSetsErrorIfHeartbeatFails) {
+  EXPECT_CALL(*GetClient(), HeartbeatAsync(_, _, _, _))
+      .WillRepeatedly(
+          InvokeArgument<3>(absl::UnavailableError("Connection refused.")));
+  // Polling must not be restarted while the service is unreachable.
+  EXPECT_CALL(*GetClient(), PollForErrorAsync(_, _, _, _))
+      .WillOnce(InvokeArgument<3>(absl::UnavailableError("Connection reset.")));
+  CoordinationServiceAgent::Config config;
+  config.poll_for_error_from_service_at_startup = true;
+  config.heartbeat_timeout = absl::Hours(1);
+  InitializeAgent(config);
+
+  ASSERT_THAT(agent_->Connect(), absl_testing::IsOk());
+
+  ASSERT_TRUE(
+      agent_error_reported_.WaitForNotificationWithTimeout(absl::Minutes(1)));
+  EXPECT_THAT(agent_error_,
+              absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                     HasSubstr("Connection refused.")));
+  EXPECT_TRUE(agent_->IsError());
+}
+
+TEST_F(CoordinationServiceAgentTest,
+       PollForErrorUnavailableErrorFromServiceSetsError) {
+  // An error that the service reports is fatal even if its code is
+  // UNAVAILABLE, and polling is not restarted.
+  EXPECT_CALL(*GetClient(), PollForErrorAsync(_, _, _, _))
+      .WillOnce(InvokeArgument<3>(MakeCoordinationError(
+          absl::UnavailableError("Task 1 stopped sending heartbeats."))));
+  CoordinationServiceAgent::Config config;
+  config.poll_for_error_from_service_at_startup = true;
+  InitializeAgent(config);
+
+  ASSERT_THAT(agent_->Connect(), absl_testing::IsOk());
+
+  ASSERT_TRUE(agent_error_reported_.HasBeenNotified());
+  EXPECT_THAT(
+      agent_error_,
+      absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                             HasSubstr("Task 1 stopped sending heartbeats.")));
+  EXPECT_TRUE(agent_->IsError());
 }
 
 TEST_F(CoordinationServiceAgentTest, GetOwnTask) {
