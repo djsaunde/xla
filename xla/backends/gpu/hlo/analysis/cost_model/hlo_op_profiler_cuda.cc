@@ -39,8 +39,9 @@ class CuptiKernelTracer : public HloOpProfiler::KernelTracer,
     CHECK(cupti_tracer_->IsAvailable());
     profiler::CuptiTracerOptions options;
     options.cbids_selected.push_back(
-        // Not interested in API callbacks, but empty list enables them all.
-        CUPTI_DRIVER_TRACE_CBID_cu64GLMapBufferObject);
+        // Not interested in API callbacks, but an empty list enables them all.
+        // cuInit is part of the core driver API and already ran before tracing.
+        CUPTI_DRIVER_TRACE_CBID_cuInit);
     options.activities_selected.push_back(CUPTI_ACTIVITY_KIND_KERNEL);
     cupti_tracer_->Enable(options, this).IgnoreError();
   }
